@@ -1,16 +1,17 @@
-#include "stdafx.h"
 #include "usbtemp.h"
+#include <stdint.h>
 
 #define OK 0
 #define FAIL -1
 
-static unsigned char lsb_crc8(unsigned char *data_in, unsigned int len, const unsigned char generator)
+static unsigned char lsb_crc8(const unsigned char *data_in, unsigned int len, const unsigned char generator)
 {
-	unsigned char i, bit_counter;
+	unsigned int i;
+	unsigned char bit_counter;
 	unsigned char crc = 0;
 
 	for (i = 0; i < len; i++) {
-		crc ^= *(data_in + i);
+		crc ^= data_in[i];
 		bit_counter = 8;
 		do {
 			if (crc & 0x01)
@@ -41,14 +42,12 @@ static int owReset(HANDLE fd)
 		return FAIL;
 	}
 
+	// Always restore data speed below.
 	wbuff = 0xf0;
-	WriteFile(fd, &wbuff, 1, &wbytes, NULL);
-	if (wbytes != 1) {
-		return FAIL;
+	if (!WriteFile(fd, &wbuff, 1, &wbytes, NULL) || wbytes != 1) {
+		rv = FAIL;
 	}
-
-	ReadFile(fd, &rbuff, 1, &rbytes, NULL);
-	if (rbytes != 1) {
+	else if (!ReadFile(fd, &rbuff, 1, &rbytes, NULL) || rbytes != 1) {
 		rv = FAIL;
 	}
 	else {
@@ -71,43 +70,49 @@ static int owReset(HANDLE fd)
 	return rv;
 }
 
-static unsigned char owWriteByte(HANDLE fd, unsigned char wbuff)
+// Returns OK/FAIL; read-back byte in *rbuff.
+static int owWriteByte(HANDLE fd, unsigned char wbuff, unsigned char *rbuff)
 {
-	char buf[8];
-	DWORD wbytes, rbytes, remaining;
-	unsigned char rbuff, i;
+	unsigned char buf[8];
+	DWORD wbytes, rbytes, remaining, i;
+	unsigned char rb;
 
 	PurgeComm(fd, PURGE_RXCLEAR | PURGE_TXCLEAR);
 
 	for (i = 0; i < 8; i++) {
 		buf[i] = (wbuff & (1 << (i & 0x7))) ? 0xff : 0x00;
 	}
-	WriteFile(fd, &buf, 8, &wbytes, NULL);
-	if (wbytes != 8) {
+	if (!WriteFile(fd, &buf, 8, &wbytes, NULL) || wbytes != 8) {
 		return FAIL;
 	}
 
-	rbuff = 0;
+	rb = 0;
 	remaining = 8;
 	while (remaining > 0) {
-		ReadFile(fd, &buf, remaining, &rbytes, NULL);
+		// Timeout: 0 bytes, give up.
+		if (!ReadFile(fd, &buf, remaining, &rbytes, NULL) || rbytes == 0) {
+			return FAIL;
+		}
 		for (i = 0; i < rbytes; i++) {
-			rbuff >>= 1;
-			rbuff |= (buf[i] & 0x01) ? 0x80 : 0x00;
+			rb >>= 1;
+			rb |= (buf[i] & 0x01) ? 0x80 : 0x00;
 			remaining--;
 		}
 	}
-	return rbuff;
+	*rbuff = rb;
+	return OK;
 }
 
-static unsigned char owRead(HANDLE fd)
+static int owRead(HANDLE fd, unsigned char *rbuff)
 {
-	return owWriteByte(fd, 0xff);
+	return owWriteByte(fd, 0xff, rbuff);
 }
 
 static int owWrite(HANDLE fd, unsigned char wbuff)
 {
-	if (owWriteByte(fd, wbuff) != wbuff) {
+	unsigned char rbuff;
+
+	if (owWriteByte(fd, wbuff, &rbuff) == FAIL || rbuff != wbuff) {
 		return FAIL;
 	}
 	return OK;
@@ -118,6 +123,8 @@ int usbtemp::open(LPCWSTR serial_port)
 	DCB dcb = { 0 };
 	COMMTIMEOUTS timeouts = { 0 };
 
+	close();
+
 	fd = CreateFile(serial_port, GENERIC_READ | GENERIC_WRITE, 0, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
 	if (fd == INVALID_HANDLE_VALUE) {
 		return FAIL;
@@ -127,7 +134,7 @@ int usbtemp::open(LPCWSTR serial_port)
 	dcb.DCBlength = sizeof(DCB);
 
 	if (!GetCommState(fd, &dcb)) {
-		CloseHandle(fd);
+		close();
 		return FAIL;
 	}
 
@@ -137,7 +144,7 @@ int usbtemp::open(LPCWSTR serial_port)
 	dcb.Parity = NOPARITY;
 
 	if (!SetCommState(fd, &dcb)) {
-		CloseHandle(fd);
+		close();
 		return FAIL;
 	}
 
@@ -148,7 +155,7 @@ int usbtemp::open(LPCWSTR serial_port)
 	timeouts.WriteTotalTimeoutMultiplier = 10;
 
 	if (!SetCommTimeouts(fd, &timeouts)) {
-		CloseHandle(fd);
+		close();
 		return FAIL;
 	}
 
@@ -157,7 +164,11 @@ int usbtemp::open(LPCWSTR serial_port)
 
 void usbtemp::close()
 {
-	CloseHandle(fd);
+	// Safe if not open or already closed.
+	if (fd != INVALID_HANDLE_VALUE) {
+		CloseHandle(fd);
+		fd = INVALID_HANDLE_VALUE;
+	}
 }
 
 int usbtemp::rom(unsigned char *rom)
@@ -172,7 +183,9 @@ int usbtemp::rom(unsigned char *rom)
 	}
 
 	for (i = 0; i < DS18X20_ROM_SIZE; i++) {
-		rom[i] = owRead(fd);
+		if (owRead(fd, &rom[i]) == FAIL) {
+			return FAIL;
+		}
 	}
 
 	crc = lsb_crc8(rom, DS18X20_ROM_SIZE - 1, DS18X20_GENERATOR);
@@ -185,9 +198,18 @@ int usbtemp::rom(unsigned char *rom)
 
 int usbtemp::temperature(float *temperature)
 {
-	unsigned short T;
-	unsigned char i, crc, sp_sensor[DS18X20_SP_SIZE];
+	if (measure() == FAIL) {
+		return FAIL;
+	}
 
+	Sleep(800);
+
+	return acquire(temperature);
+}
+
+// Start a conversion (up to 750 ms at 12 bits).
+int usbtemp::measure()
+{
 	if (owReset(fd) == FAIL) {
 		return FAIL;
 	}
@@ -198,7 +220,13 @@ int usbtemp::temperature(float *temperature)
 		return FAIL;
 	}
 
-	Sleep(800);
+	return OK;
+}
+
+// Read and validate the DS18B20 scratchpad.
+int usbtemp::readScratchpad(unsigned char *sp_sensor)
+{
+	unsigned char i, crc;
 
 	if (owReset(fd) == FAIL) {
 		return FAIL;
@@ -211,25 +239,131 @@ int usbtemp::temperature(float *temperature)
 	}
 
 	for (i = 0; i < DS18X20_SP_SIZE; i++) {
-		sp_sensor[i] = owRead(fd);
+		if (owRead(fd, &sp_sensor[i]) == FAIL) {
+			return FAIL;
+		}
 	}
 
-	if ((sp_sensor[4] & 0x9f) != 0x1f) {
-		return FAIL;
-	}
-
+	// CRC first; config is only valid if intact.
 	crc = lsb_crc8(&sp_sensor[0], DS18X20_SP_SIZE - 1, DS18X20_GENERATOR);
 	if (sp_sensor[DS18X20_SP_SIZE - 1] != crc) {
 		return FAIL;
 	}
 
-	T = (sp_sensor[1] << 8) + (sp_sensor[0] & 0xff);
-	if ((T >> 15) & 0x01) {
-		T--;
-		T ^= 0xffff;
-		T *= -1;
+	if ((sp_sensor[DS18X20_SP_CONFIG] & DS18X20_CONFIG_MASK) != DS18X20_CONFIG_FIXED) {
+		return FAIL;
 	}
+
+	return OK;
+}
+
+// Last conversion result, degrees Celsius.
+int usbtemp::acquire(float *temperature)
+{
+	int16_t T;
+	unsigned char sp_sensor[DS18X20_SP_SIZE];
+
+	if (readScratchpad(sp_sensor) == FAIL) {
+		return FAIL;
+	}
+
+	// Signed 16-bit, 1/16 degree steps.
+	T = (int16_t)((sp_sensor[1] << 8) | sp_sensor[0]);
 	*temperature = (float)T / 16;
+
+	return OK;
+}
+
+// Current resolution, 9..12 bits.
+int usbtemp::getPrecision(int *precision)
+{
+	unsigned char sp_sensor[DS18X20_SP_SIZE];
+
+	if (readScratchpad(sp_sensor) == FAIL) {
+		return FAIL;
+	}
+
+	// Resolution is in config bits 6:5.
+	*precision = ((sp_sensor[DS18X20_SP_CONFIG] >> 5) & 0x03) + DS18X20_MIN_PRECISION;
+
+	return OK;
+}
+
+// Set resolution and save to EEPROM.
+int usbtemp::setPrecision(int precision)
+{
+	unsigned char i, status, cfg_new, sp_sensor[DS18X20_SP_SIZE];
+
+	if (precision < DS18X20_MIN_PRECISION || precision > DS18X20_MAX_PRECISION) {
+		return FAIL;
+	}
+
+	cfg_new = (unsigned char)(DS18X20_CONFIG_FIXED | ((precision - DS18X20_MIN_PRECISION) << 5));
+
+	// Recall E2: compare against EEPROM, not a possibly unsaved scratchpad.
+	if (owReset(fd) == FAIL) {
+		return FAIL;
+	}
+	if (owWrite(fd, 0xcc) == FAIL) {
+		return FAIL;
+	}
+	if (owWrite(fd, 0xb8) == FAIL) {
+		return FAIL;
+	}
+	// Reads 0 until the recall is done.
+	for (i = 0; ; i++) {
+		if (i == 10) {
+			return FAIL;
+		}
+		if (owRead(fd, &status) == FAIL) {
+			return FAIL;
+		}
+		if (status != 0x00) {
+			break;
+		}
+	}
+
+	if (readScratchpad(sp_sensor) == FAIL) {
+		return FAIL;
+	}
+	// Already set: skip the EEPROM write.
+	if (sp_sensor[DS18X20_SP_CONFIG] == cfg_new) {
+		return OK;
+	}
+
+	// Write Scratchpad: TH, TL unchanged, new config.
+	if (owReset(fd) == FAIL) {
+		return FAIL;
+	}
+	if (owWrite(fd, 0xcc) == FAIL) {
+		return FAIL;
+	}
+	if (owWrite(fd, 0x4e) == FAIL) {
+		return FAIL;
+	}
+	if (owWrite(fd, sp_sensor[DS18X20_SP_TH]) == FAIL) {
+		return FAIL;
+	}
+	if (owWrite(fd, sp_sensor[DS18X20_SP_TL]) == FAIL) {
+		return FAIL;
+	}
+	if (owWrite(fd, cfg_new) == FAIL) {
+		return FAIL;
+	}
+
+	// Copy Scratchpad to EEPROM.
+	if (owReset(fd) == FAIL) {
+		return FAIL;
+	}
+	if (owWrite(fd, 0xcc) == FAIL) {
+		return FAIL;
+	}
+	if (owWrite(fd, 0x48) == FAIL) {
+		return FAIL;
+	}
+
+	// The EEPROM write takes up to 10 ms.
+	Sleep(10);
 
 	return OK;
 }
